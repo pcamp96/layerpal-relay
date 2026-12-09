@@ -1,5 +1,6 @@
--- LayerPal push relay. One row per installed app (phone); relay_token is the
--- secret in that phone's webhook URL.
+-- LayerPal push relay: the full, current schema for a new database.
+-- Existing databases: apply the files in migrations/ in order instead.
+-- One row per installed app (phone); relay_token is the secret in that phone's webhook URL.
 CREATE TABLE IF NOT EXISTS devices (
   relay_token  TEXT PRIMARY KEY,
   device_token TEXT NOT NULL,
@@ -7,7 +8,13 @@ CREATE TABLE IF NOT EXISTS devices (
   start_token  TEXT,              -- Live Activity push-to-start token (iOS 17.2+)
   created_at   INTEGER NOT NULL,
   updated_at   INTEGER NOT NULL,
-  last_hook_at INTEGER
+  last_hook_at INTEGER,
+  server_url   TEXT,              -- the phone's Bambuddy address, for polling
+  poll_key     TEXT,              -- read-only API key, AES-GCM ciphertext (iv:ct, base64)
+  last_state   TEXT,              -- hash of the last content-state pushed
+  last_push_at INTEGER,
+  last_poll_error TEXT,
+  start_sent_at INTEGER           -- epoch seconds of the last push-to-start; NULL once nothing is active
 );
 
 -- Running Live Activities, keyed by printer name (Bambuddy webhooks carry names, not ids).
@@ -29,5 +36,7 @@ CREATE TABLE IF NOT EXISTS prints (
   finish_at   INTEGER NOT NULL,    -- epoch seconds; 0 when unknown
   job         TEXT NOT NULL,
   updated_at  INTEGER NOT NULL,    -- epoch seconds
+  layer        INTEGER NOT NULL DEFAULT 0,
+  total_layers INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (relay_token, printer)
 );
