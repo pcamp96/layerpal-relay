@@ -5,9 +5,9 @@
 // events to it; the relay turns them into APNs alerts.
 //
 // The Lock Screen card (one Live Activity for all active prints) is kept
-// current by a once-a-minute check of the phone's Bambuddy, using a separate
-// read-only API key the app hands over at setup (AES-GCM encrypted at rest).
-// Webhooks still trigger an immediate refresh.
+// current by a once-a-minute check of each of the phone's Bambuddy servers,
+// using a separate read-only API key per server that the app hands over at
+// setup (AES-GCM encrypted at rest). Webhooks still trigger an immediate refresh.
 
 import { type ApnsEnvironment, type ApnsKey, isDeadToken, sendPush } from "./apns";
 import { open, seal } from "./crypto";
@@ -25,6 +25,7 @@ import {
   stateKey,
   wantsAlert,
 } from "./events";
+import { type PollCredentialsBody, adoptLegacy, hookServerKey, hookTarget, pollCredentials, sameServer } from "./servers";
 
 export interface Env {
   DB: D1Database;
@@ -42,12 +43,20 @@ interface DeviceRow {
   device_token: string;
   environment: ApnsEnvironment;
   start_token: string | null;
-  server_url?: string | null;
-  poll_key?: string | null;
   last_state?: string | null;
   last_push_at?: number | null;
   /** Set when a push-to-start went out; cleared when nothing is printing. */
   start_sent_at?: number | null;
+  /** The keyed server that key-less webhooks belong to (an upgraded phone's original server). */
+  legacy_server_key?: string | null;
+}
+
+/** One Bambuddy server the relay polls for a phone. */
+interface PollServer {
+  relay_token: string;
+  server_key: string;
+  server_url: string;
+  poll_key: string;
 }
 
 const HEX = /^[0-9a-f]{16,200}$/i;
@@ -58,6 +67,8 @@ const HEARTBEAT_S = 5 * 60;
 const MAX_BODY = 512 * 1024; // Bambuddy may include a base64 image we ignore
 /** Cron fan-out cap per minute (subrequest budget). */
 const MAX_POLLS_PER_RUN = 20;
+/** The same budget counted in servers, for phones with several: each is two Bambuddy fetches plus a few D1 calls. */
+const MAX_SERVER_POLLS_PER_RUN = 40;
 
 const json = (data: unknown, status = 200) =>
   new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json" } });
@@ -84,7 +95,7 @@ async function readJson<T>(req: Request): Promise<T | null> {
 }
 
 const DEVICE_COLS =
-  "relay_token, device_token, environment, start_token, server_url, poll_key, last_state, last_push_at, start_sent_at";
+  "relay_token, device_token, environment, start_token, last_state, last_push_at, start_sent_at, legacy_server_key";
 const PRINT_COLS = "printer, phase, progress, finish_at, job, updated_at, layer, total_layers";
 
 async function getDevice(env: Env, relayToken: string): Promise<DeviceRow | null> {
@@ -111,7 +122,8 @@ export default {
       await deleteDevice(env, parts[2]);
       return new Response(null, { status: 204 });
     }
-    if (req.method === "POST" && parts[0] === "v1" && parts[1] === "hook" && parts[2]) return hook(req, env, parts[2]);
+    const target = req.method === "POST" ? hookTarget(parts) : null;
+    if (target) return "error" in target ? json({ error: target.error }, 400) : hook(req, env, target.relayToken, target.serverKey);
     return json({ error: "not found" }, 404);
   },
 
@@ -126,6 +138,7 @@ async function deleteDevice(env: Env, relayToken: string): Promise<void> {
   await env.DB.batch([
     env.DB.prepare("DELETE FROM activities WHERE relay_token = ?").bind(relayToken),
     env.DB.prepare("DELETE FROM prints WHERE relay_token = ?").bind(relayToken),
+    env.DB.prepare("DELETE FROM poll_servers WHERE relay_token = ?").bind(relayToken),
     env.DB.prepare("DELETE FROM devices WHERE relay_token = ?").bind(relayToken),
   ]);
 }
@@ -167,37 +180,93 @@ async function register(req: Request, env: Env, url: URL): Promise<Response> {
       env.DB.prepare("DELETE FROM prints WHERE relay_token = ?").bind(token),
     ]);
   }
-  const device = await getDevice(env, token);
+  const polled = await env.DB.prepare("SELECT server_key FROM poll_servers WHERE relay_token = ?")
+    .bind(token)
+    .all<{ server_key: string }>();
+  const polledServers = polled.results.map((r) => r.server_key);
   return json({
     relay_token: token,
     webhook_url: `${url.origin}/v1/hook/${token}`,
     push_ready: !!apnsKey(env, environment),
-    polling: !!device?.poll_key,
+    polling: polledServers.length > 0,
+    // Which servers the relay checks for this phone ("" is the original server), so the app can fill gaps.
+    polled_servers: polledServers,
   });
 }
 
-/** The app hands over its server URL + a read-only Bambuddy key for status polling. */
+/** The app hands over a server's URL + a read-only Bambuddy key for status polling, one server at a time. */
 async function setPollCredentials(req: Request, env: Env): Promise<Response> {
   if (!env.POLL_KEY_SECRET) return json({ error: "polling not configured" }, 503);
-  const body = await readJson<{ relay_token?: string; server_url?: string; api_key?: string }>(req);
+  const body = await readJson<PollCredentialsBody>(req);
   if (!body?.relay_token || !(await getDevice(env, body.relay_token))) return json({ error: "unknown device" }, 404);
-  if (!body.server_url || !body.api_key) {
-    await env.DB.prepare("UPDATE devices SET server_url = NULL, poll_key = NULL WHERE relay_token = ?").bind(body.relay_token).run();
+  const token = body.relay_token;
+  // The single-server key used to live on devices; poll_servers holds it now, so drop the old copy.
+  const clearOldCopy = env.DB.prepare("UPDATE devices SET server_url = NULL, poll_key = NULL WHERE relay_token = ?").bind(token);
+  const adopt = adoptLegacy(body);
+  if (adopt) {
+    if ("error" in adopt) return json({ error: adopt.error }, 400);
+    await env.DB.batch([...adoptOriginal(env, token, adopt.serverKey), clearOldCopy]);
     return new Response(null, { status: 204 });
   }
-  let server: URL;
-  try {
-    server = new URL(body.server_url);
-  } catch {
-    return json({ error: "bad server_url" }, 400);
+  const creds = pollCredentials(body);
+  if ("error" in creds) return json({ error: creds.error }, 400);
+  const forget = (serverKey: string) => [
+    env.DB.prepare("DELETE FROM poll_servers WHERE relay_token = ? AND server_key = ?").bind(token, serverKey),
+    env.DB.prepare("DELETE FROM prints WHERE relay_token = ? AND server_key = ?").bind(token, serverKey),
+  ];
+  if (!creds.server) {
+    await env.DB.batch([
+      ...forget(creds.serverKey),
+      clearOldCopy,
+      // Key-less webhooks go back to the original server once the server they belonged to is gone.
+      env.DB.prepare("UPDATE devices SET legacy_server_key = NULL WHERE relay_token = ? AND legacy_server_key = ?").bind(
+        token,
+        creds.serverKey,
+      ),
+    ]);
+    return new Response(null, { status: 204 });
   }
-  if (server.protocol !== "https:") return json({ error: "Bambuddy must be reachable over https for background updates" }, 400);
-  const sealed = await seal(env.POLL_KEY_SECRET, body.api_key);
-  const base = server.origin + server.pathname.replace(/\/?$/, "/");
-  await env.DB.prepare("UPDATE devices SET server_url = ?, poll_key = ?, last_poll_error = NULL WHERE relay_token = ?")
-    .bind(base, sealed, body.relay_token)
-    .run();
+  const sealed = await seal(env.POLL_KEY_SECRET, creds.server.apiKey);
+  const original = creds.serverKey
+    ? await env.DB.prepare("SELECT server_url FROM poll_servers WHERE relay_token = ? AND server_key = ''")
+        .bind(token)
+        .first<{ server_url: string }>()
+    : null;
+  await env.DB.batch([
+    env.DB.prepare(
+      "INSERT INTO poll_servers (relay_token, server_key, server_url, poll_key, last_poll_error, updated_at) " +
+        "VALUES (?, ?, ?, ?, NULL, ?) ON CONFLICT(relay_token, server_key) DO UPDATE SET server_url = excluded.server_url, " +
+        "poll_key = excluded.poll_key, last_poll_error = NULL, updated_at = excluded.updated_at",
+    ).bind(token, creds.serverKey, creds.server.url, sealed, Date.now()),
+    // An upgraded app re-registering its original server under a real key: without this it'd be polled (and shown)
+    // twice. A different server is a second one, and the original keeps being polled.
+    ...(original && sameServer(original.server_url, creds.server.url) ? forget("") : []),
+    clearOldCopy,
+    // The upgraded phone's webhook still uses the key-less URL in this server's Bambuddy.
+    ...(creds.legacyHook
+      ? [env.DB.prepare("UPDATE devices SET legacy_server_key = ? WHERE relay_token = ?").bind(creds.serverKey, token)]
+      : []),
+  ]);
   return new Response(null, { status: 204 });
+}
+
+/** Files the phone's original ('') server, its printers and its key-less webhooks under serverKey. Safe to repeat. */
+function adoptOriginal(env: Env, token: string, serverKey: string): D1PreparedStatement[] {
+  return [
+    // Its credentials move to the key, unless the app has already set that server up under it (then the keyed row wins).
+    env.DB.prepare(
+      "UPDATE poll_servers SET server_key = ? WHERE relay_token = ? AND server_key = '' " +
+        "AND NOT EXISTS (SELECT 1 FROM poll_servers WHERE relay_token = ? AND server_key = ?)",
+    ).bind(serverKey, token, token, serverKey),
+    env.DB.prepare("DELETE FROM poll_servers WHERE relay_token = ? AND server_key = ''").bind(token),
+    // Its printers move too, except where the keyed server already has a row for that printer.
+    env.DB.prepare(
+      "DELETE FROM prints WHERE relay_token = ? AND server_key = '' " +
+        "AND printer IN (SELECT printer FROM prints WHERE relay_token = ? AND server_key = ?)",
+    ).bind(token, token, serverKey),
+    env.DB.prepare("UPDATE prints SET server_key = ? WHERE relay_token = ? AND server_key = ''").bind(serverKey, token),
+    env.DB.prepare("UPDATE devices SET legacy_server_key = ? WHERE relay_token = ?").bind(serverKey, token),
+  ];
 }
 
 async function registerActivity(req: Request, env: Env): Promise<Response> {
@@ -223,10 +292,10 @@ async function registerActivity(req: Request, env: Env): Promise<Response> {
 
 // MARK: Webhooks
 
-function upsertPrint(env: Env, relayToken: string, r: PrintRow): D1PreparedStatement {
+function upsertPrint(env: Env, relayToken: string, serverKey: string, r: PrintRow): D1PreparedStatement {
   return env.DB.prepare(
-    `INSERT INTO prints (relay_token, ${PRINT_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ` +
-      "ON CONFLICT(relay_token, printer) DO UPDATE SET phase = excluded.phase, progress = excluded.progress, " +
+    `INSERT INTO prints (relay_token, server_key, ${PRINT_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ` +
+      "ON CONFLICT(relay_token, server_key, printer) DO UPDATE SET phase = excluded.phase, progress = excluded.progress, " +
       // Keep the last known ETA / job / layers when an event doesn't carry them.
       "finish_at = CASE WHEN excluded.finish_at > 0 OR excluded.phase NOT IN ('printing','paused','preparing','error') " +
       "THEN excluded.finish_at ELSE prints.finish_at END, " +
@@ -234,12 +303,13 @@ function upsertPrint(env: Env, relayToken: string, r: PrintRow): D1PreparedState
       "layer = CASE WHEN excluded.layer > 0 THEN excluded.layer ELSE prints.layer END, " +
       "total_layers = CASE WHEN excluded.total_layers > 0 THEN excluded.total_layers ELSE prints.total_layers END, " +
       "updated_at = excluded.updated_at",
-  ).bind(relayToken, r.printer, r.phase, r.progress, r.finish_at, r.job, r.updated_at, r.layer ?? 0, r.total_layers ?? 0);
+  ).bind(relayToken, serverKey, r.printer, r.phase, r.progress, r.finish_at, r.job, r.updated_at, r.layer ?? 0, r.total_layers ?? 0);
 }
 
-async function hook(req: Request, env: Env, relayToken: string): Promise<Response> {
+async function hook(req: Request, env: Env, relayToken: string, pathKey: string): Promise<Response> {
   const device = await getDevice(env, relayToken);
   if (!device) return json({ error: "unknown device" }, 404);
+  const serverKey = hookServerKey(pathKey, device.legacy_server_key);
   const w = await readJson<BambuddyWebhook>(req);
   if (!w) return json({ error: "expected Bambuddy generic webhook JSON" }, 400);
   const key = apnsKey(env, device.environment);
@@ -253,18 +323,18 @@ async function hook(req: Request, env: Env, relayToken: string): Promise<Respons
   console.log(JSON.stringify({ at: "hook", event: w.event, phase: update?.phase ?? null }));
   let started = false;
   if (update) {
-    await upsertPrint(env, relayToken, update).run();
+    await upsertPrint(env, relayToken, serverKey, update).run();
     const r = await syncActivity(env, key, device, nowS, { force: true, starter: update.printer });
     results.push(`activity:${r}`);
     started = r === "started";
   }
   // Start/progress normally only feed the card; if no card could be started, notify instead.
-  if (wantsAlert(w.event) || (w.event === "print_start" && !started)) results.push(await alert(env, key, device, w));
+  if (wantsAlert(w.event) || (w.event === "print_start" && !started)) results.push(await alert(env, key, device, w, serverKey));
   return json({ ok: true, results });
 }
 
-async function alert(env: Env, key: ApnsKey, device: DeviceRow, w: BambuddyWebhook): Promise<string> {
-  const r = await sendPush(key, device.device_token, alertPayload(w), {
+async function alert(env: Env, key: ApnsKey, device: DeviceRow, w: BambuddyWebhook, serverKey: string): Promise<string> {
+  const r = await sendPush(key, device.device_token, alertPayload(w, serverKey), {
     environment: device.environment,
     bundleId: env.APNS_BUNDLE_ID,
   });
@@ -279,25 +349,72 @@ async function alert(env: Env, key: ApnsKey, device: DeviceRow, w: BambuddyWebho
 
 async function pollAll(env: Env): Promise<void> {
   if (!env.POLL_KEY_SECRET) return;
-  // Phones that have a card running, or could start one.
+  // Phones with a server to poll that have a card running, or could start one.
   const { results: devices } = await env.DB.prepare(
-    `SELECT ${DEVICE_COLS} FROM devices WHERE poll_key IS NOT NULL AND server_url IS NOT NULL ` +
+    `SELECT ${DEVICE_COLS} FROM devices WHERE EXISTS (SELECT 1 FROM poll_servers s WHERE s.relay_token = devices.relay_token) ` +
       "AND (start_token IS NOT NULL OR EXISTS (SELECT 1 FROM activities a WHERE a.relay_token = devices.relay_token)) " +
       "ORDER BY COALESCE(last_push_at, 0) ASC LIMIT ?",
   )
     .bind(MAX_POLLS_PER_RUN)
     .all<DeviceRow>();
-  const results = await Promise.allSettled(devices.map((d) => pollDevice(env, d)));
+  const servers = new Map<string, PollServer[]>();
+  if (devices.length) {
+    const { results } = await env.DB.prepare(
+      `SELECT relay_token, server_key, server_url, poll_key FROM poll_servers WHERE relay_token IN (${devices.map(() => "?").join(", ")}) ` +
+        "ORDER BY server_key",
+    )
+      .bind(...devices.map((d) => d.relay_token))
+      .all<PollServer>();
+    for (const s of results) servers.set(s.relay_token, [...(servers.get(s.relay_token) ?? []), s]);
+  }
+  // Stalest phones first, until the server budget runs out.
+  let budget = MAX_SERVER_POLLS_PER_RUN;
+  const polls: Promise<string>[] = [];
+  for (const d of devices) {
+    if (budget <= 0) break;
+    const mine = (servers.get(d.relay_token) ?? []).slice(0, budget);
+    budget -= mine.length;
+    if (mine.length) polls.push(pollDevice(env, d, mine));
+  }
+  const results = await Promise.allSettled(polls);
   console.log(JSON.stringify({ at: "poll", results: results.map((r) => (r.status === "fulfilled" ? r.value : String(r.reason))) }));
 }
 
-async function pollDevice(env: Env, device: DeviceRow): Promise<string> {
+/** Polls each of the phone's servers, then brings its card up to date once. */
+async function pollDevice(env: Env, device: DeviceRow, servers: PollServer[]): Promise<string> {
   const key = apnsKey(env, device.environment);
-  if (!key || !device.poll_key || !device.server_url || !env.POLL_KEY_SECRET) return "skip";
+  const secret = env.POLL_KEY_SECRET;
+  if (!key || !secret) return "skip";
   const nowS = Math.floor(Date.now() / 1000);
+  const polled = await Promise.allSettled(servers.map((s) => pollServer(env, secret, s, nowS)));
+  const errors = polled.flatMap((r) => (r.status === "rejected" ? [`error:${r.reason}`] : []));
+  // Nothing new from any server: leave the card alone so it goes stale, as it would with one server.
+  if (errors.length === servers.length) return errors.join(" ");
   try {
-    const apiKey = await open(env.POLL_KEY_SECRET, device.poll_key);
-    const server = device.server_url;
+    return [await syncActivity(env, key, device, nowS, { force: false }), ...errors].join(" ");
+  } catch (e) {
+    return [`error:${e}`, ...errors].join(" ");
+  }
+}
+
+/** Refreshes one server's rows in prints and records how the poll went. Throws if the server couldn't be read. */
+async function pollServer(env: Env, secret: string, s: PollServer, nowS: number): Promise<void> {
+  const setError = (error: string) =>
+    env.DB.prepare("UPDATE poll_servers SET last_poll_error = ? WHERE relay_token = ? AND server_key = ?").bind(
+      error,
+      s.relay_token,
+      s.server_key,
+    );
+  // updated_at tells a print that went quiet from one only webhooks report (see isQuiet).
+  const setAnswered = () =>
+    env.DB.prepare("UPDATE poll_servers SET last_poll_error = NULL, updated_at = ? WHERE relay_token = ? AND server_key = ?").bind(
+      nowS * 1000,
+      s.relay_token,
+      s.server_key,
+    );
+  try {
+    const apiKey = await open(secret, s.poll_key);
+    const server = s.server_url;
     const get = async <T>(path: string): Promise<T> => {
       const res = await fetch(new URL(`api/v1/${path}`, server), {
         // "-" = the user's Bambuddy has login turned off.
@@ -310,19 +427,16 @@ async function pollDevice(env: Env, device: DeviceRow): Promise<string> {
     const ids = printers.filter((p) => p.is_active !== false).map((p) => p.id);
     const statuses = ids.length ? await get<StatusLite[]>(`bulk/printer-statuses?ids=${ids.join(",")}`) : [];
 
-    const { results: existingRows } = await env.DB.prepare(`SELECT ${PRINT_COLS} FROM prints WHERE relay_token = ?`)
-      .bind(device.relay_token)
+    // Only this server's rows: a same-named printer on another server is a different printer.
+    const { results: existingRows } = await env.DB.prepare(`SELECT ${PRINT_COLS} FROM prints WHERE relay_token = ? AND server_key = ?`)
+      .bind(s.relay_token, s.server_key)
       .all<PrintRow>();
     const existing = new Map(existingRows.map((r) => [r.printer, r]));
     const rows = rowsFromStatuses(printers, statuses, existing, nowS);
-    if (rows.length) await env.DB.batch(rows.map((r) => upsertPrint(env, device.relay_token, r)));
-    await env.DB.prepare("UPDATE devices SET last_poll_error = NULL WHERE relay_token = ?").bind(device.relay_token).run();
-    return await syncActivity(env, key, device, nowS, { force: false });
+    await env.DB.batch([...rows.map((r) => upsertPrint(env, s.relay_token, s.server_key, r)), setAnswered()]);
   } catch (e) {
-    await env.DB.prepare("UPDATE devices SET last_poll_error = ? WHERE relay_token = ?")
-      .bind(String(e).slice(0, 300), device.relay_token)
-      .run();
-    return `error:${e}`;
+    await setError(String(e).slice(0, 300)).run();
+    throw e;
   }
 }
 
@@ -336,7 +450,10 @@ async function syncActivity(
   nowS: number,
   opts: { force: boolean; starter?: string },
 ): Promise<string> {
-  const { results: rows } = await env.DB.prepare(`SELECT ${PRINT_COLS} FROM prints WHERE relay_token = ?`)
+  const { results: rows } = await env.DB.prepare(
+    `SELECT server_key, ${PRINT_COLS}, (SELECT s.updated_at / 1000 FROM poll_servers s ` +
+      "WHERE s.relay_token = prints.relay_token AND s.server_key = prints.server_key) AS polled_at FROM prints WHERE relay_token = ?",
+  )
     .bind(device.relay_token)
     .all<PrintRow>();
   const state = activityState(rows, nowS);

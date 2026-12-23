@@ -7,11 +7,11 @@ Apple only accepts pushes for an app from a server that holds that app's APNs ke
 ## How it works
 
 1. LayerPal registers the phone at `POST /v1/register` and gets back a private webhook URL (`/v1/hook/<token>`).
-2. The app adds that URL to your Bambuddy as a stock **Webhook** notification provider. Bambuddy doesn't need any changes.
+2. The app adds that URL to your Bambuddy as a stock **Webhook** notification provider. If you use more than one Bambuddy server, each one gets the URL with that server's id on the end. Bambuddy doesn't need any changes.
 3. When Bambuddy posts an event, the relay sends an APNs alert to the phone and refreshes the Live Activity.
-4. While a print is running, a cron job checks your Bambuddy's status once a minute and updates the Lock Screen card. It uses a read-only API key that the app hands over at `POST /v1/poll-credentials`. The key is encrypted at rest with AES-GCM.
+4. While a print is running, a cron job checks each of your Bambuddy servers once a minute and updates the Lock Screen card. It uses a read-only API key for each server that the app hands over at `POST /v1/poll-credentials`. The keys are encrypted at rest with AES-GCM. If a printer or its server goes offline mid-print, that print leaves the card after 15 minutes without news and comes back when the server answers again.
 
-The relay stores each phone's push tokens, its Bambuddy address and that read-only key. It doesn't store print files, camera images or passwords. `DELETE /v1/devices/<token>` removes a phone.
+The relay stores each phone's push tokens and, for each Bambuddy server the app sets up, its address and that read-only key. It also keeps the latest state of each printer's job for the Lock Screen card. It doesn't store print files, camera images or passwords. `DELETE /v1/devices/<token>` removes a phone and everything stored for it.
 
 ## What you need
 
@@ -71,11 +71,30 @@ Debug builds from Xcode register as `sandbox`; TestFlight and App Store builds r
 
 ## Upgrading an existing database
 
-`schema.sql` is the full schema for a new database. If yours was created from an older version, apply the files in `migrations/` that you haven't run yet, in order:
+`schema.sql` is the full schema for a new database. If yours was created from an older version, apply the files in `migrations/` that you haven't run yet, in order. For example, for `0004_multi_server.sql`:
 
 ```sh
-npx wrangler d1 execute layerpal-relay --remote --file migrations/0002_polling.sql --config wrangler.prod.toml
+npx wrangler d1 execute layerpal-relay --remote --file migrations/0004_multi_server.sql --config wrangler.prod.toml
 ```
+
+`0004_multi_server.sql` lets a phone follow more than one Bambuddy server. It moves each phone's existing server into the new `poll_servers` table and rebuilds `prints`. Older versions of the Worker can't use the result, so deploy this version right after applying it.
+
+## API
+
+Request bodies are JSON.
+
+- `POST /v1/register` with `device_token`, `environment` (`sandbox` or `production`) and optionally `push_to_start_token`, `relay_token` (to update an existing registration) and `live_activities` (`false` turns the Lock Screen card off). Returns `relay_token`, `webhook_url`, `push_ready`, `polling`, which is true when the relay has at least one Bambuddy server to check for the phone, and `polled_servers`, the `server_key` of each of those servers (`""` for the original one).
+- `POST /v1/activity` with `relay_token` and `push_token`, the update token of the running Lock Screen card.
+- `POST /v1/poll-credentials` with `relay_token`, `server_url` (https only) and `api_key`, and optionally:
+  - `server_key`: the app's id for this Bambuddy server (letters, digits and hyphens, up to 64). Without it, the request is about the phone's only server, as in earlier versions of the app. Setting a server with a `server_key` at the same address replaces that earlier key-less entry; a different address is added alongside it.
+  - `legacy_hook`: `true`, together with a `server_key`, when the phone's key-less webhook URL is the one installed in this server's Bambuddy (a phone set up before it could follow more than one server). Events posted to the key-less URL then count as this server's.
+
+  Leave out `server_url` or `api_key` to stop checking that server and forget its printers.
+
+  An upgraded app calls it once with `relay_token`, `server_key` and `adopt_legacy: true` to file its original server and that server's printers under that `server_key`, without sending the server's key again. Events posted to the key-less webhook URL then count as that server's too.
+- `POST /v1/hook/<relay_token>` or `POST /v1/hook/<relay_token>/<server_key>`: where Bambuddy posts its webhook events. A server the app set up with a `server_key` gets the `webhook_url` from `register` with that `server_key` added as the last path segment. Alerts for a printer on a keyed server carry that `server_key`.
+- `DELETE /v1/devices/<relay_token>` removes a phone.
+- `GET /health` shows which APNs environments are set up and whether polling is turned on.
 
 ## Development
 
